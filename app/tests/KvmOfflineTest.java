@@ -167,7 +167,10 @@ public final class KvmOfflineTest {
             reject(file, SUPERMICRO.replace("http://bmc.example:80/", "ftp://bmc.example/"));
             reject(file, DELL.replace("https://bmc.example/software/avctKVM.jar", "https://other.example/avctKVM.jar"));
             reject(file, DELL.replace("version=\"1.6+\"", "version=\"1.6+\" java-vm-args=\"-javaagent:unknown.jar\""));
-            reject(file, DELL.replace("arch=\"amd64\"", "arch=\"x86\""));
+            // A missing native library is a warning, because some viewers still open without it.
+            Files.write(file, DELL.replace("arch=\"amd64\"", "arch=\"x86\"").getBytes(UTF_8));
+            verify(Kvm.validate(file, true).warning.contains("no native library for Windows x64"));
+            verify(Kvm.validate(file, false).warning.isEmpty());
             Files.write(arbitrary, DELL.getBytes(UTF_8));
             Files.write(unrelated, "<jnlp codebase=\"https://bmc.example/\"><information><title>Time Tracker</title></information><resources><jar href=\"timer.jar\"/></resources><application-desc/></jnlp>".getBytes(UTF_8));
             Files.setLastModifiedTime(pinned, FileTime.fromMillis(100000));

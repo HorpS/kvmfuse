@@ -54,6 +54,8 @@ public final class Kvm {
         final boolean legacyTls;
         /** Short vendor name for display, such as "Supermicro · ATEN". */
         String vendor = "Java console";
+        /** Problem that does not stop the launch, or empty. */
+        String warning = "";
 
         Launch(Path file, byte[] contents, String site, String title, boolean insyde,
                 boolean console, int kvmPort, int mediaPort, boolean media) {
@@ -274,7 +276,6 @@ public final class Kvm {
             }
         }
         require(compatibleJar, "This viewer has no Java application archive for this system.");
-        require(!nativeLibraries || compatibleNative, "This viewer has no Intel 64-bit native library for this system.");
         boolean console = identity.toString().toLowerCase(Locale.ROOT)
                 .matches("(?s).*(kvm|console|viewer|ipmi|idrac|ilo|remote display).*");
         NodeList arguments = (NodeList) xpath.evaluate("/jnlp/application-desc/argument", doc, XPathConstants.NODESET);
@@ -290,6 +291,10 @@ public final class Kvm {
         boolean legacy = console && (identity + " " + vendor).toLowerCase(Locale.ROOT)
                 .matches("(?s).*(tw\\.com\\.aten|\\baten\\b|ikvm|supermicro|jviewer|american megatrends|com\\.ami\\.|quanta).*");
         Launch launch = new Launch(path, bytes, origin, title, false, console, kvmPort, mediaPort, false, legacy);
+        if (nativeLibraries && !compatibleNative) {
+            launch.warning = "This viewer has no native library for " + (windows ? "Windows" : "macOS")
+                    + " x64. The console may still open, but virtual media or keyboard features may not work.";
+        }
         launch.vendor = vendorName((identity + " " + vendor).toLowerCase(Locale.ROOT), vendor.trim());
         return launch;
     }
@@ -455,6 +460,7 @@ public final class Kvm {
                     command.add("-J" + flag);
                 } else {
                     require(Files.isRegularFile(Paths.get(command.get(0))), "Java Web Start is missing. Run setup again.");
+                    if (!file.warning.isEmpty()) log.accept("Warning: " + file.warning);
                     if (file.legacyTls) {
                         Files.write(security, legacyPolicy().getBytes(US_ASCII), CREATE_NEW);
                         flag = "-Djava.security.properties=" + security.toUri().toASCIIString();

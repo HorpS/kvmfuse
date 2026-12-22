@@ -482,6 +482,7 @@ final class KvmPanel extends JPanel {
         showAge();
         log.setText("");
         note("Check the address, then open the console.");
+        if (!launch.warning.isEmpty()) note("Warning: " + launch.warning);
         updateButtons();
     }
 
