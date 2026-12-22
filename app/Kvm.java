@@ -435,6 +435,7 @@ public final class Kvm {
         Path work = Files.createTempDirectory("insyde-ikvm-");
         Path jnlp = work.resolve("launch.jnlp");
         Path security = work.resolve("viewer.security");
+        Path keyboard = work.resolve("keyboard-fix.dylib");
         try {
             if (MAC && file.insyde) {
                 Files.write(jnlp, file.contents, CREATE_NEW);
@@ -476,7 +477,16 @@ public final class Kvm {
                     command.add(jnlp.toString());
                     ProcessBuilder process = new ProcessBuilder(command);
                     configureJava(process);
-                    if (flag != null) process.environment().put("JAVA_TOOL_OPTIONS", flag);
+                    String options = flag;
+                    if (MAC && file.vendor.startsWith("Supermicro")) {
+                        // This viewer exits when macOS denies it the keyboard lights; see native/keyboard_fix.c.
+                        try (InputStream agent = Kvm.class.getResourceAsStream("/keyboard-fix.dylib")) {
+                            require(agent != null, "The keyboard compatibility fix is missing. Run setup again.");
+                            Files.copy(agent, keyboard);
+                        }
+                        options = (flag == null ? "" : flag + " ") + "-agentpath:" + keyboard;
+                    }
+                    if (options != null) process.environment().put("JAVA_TOOL_OPTIONS", options);
                     try {
                         run(process, null, log);
                     } finally {
@@ -487,7 +497,7 @@ public final class Kvm {
             }
         } finally {
             work.toFile().deleteOnExit();
-            for (Path path : Arrays.asList(security, jnlp, work)) {
+            for (Path path : Arrays.asList(security, keyboard, jnlp, work)) {
                 try { Files.deleteIfExists(path); }
                 catch (IOException error) { path.toFile().deleteOnExit(); }
             }

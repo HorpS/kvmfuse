@@ -84,6 +84,7 @@ def main():
         with ZipFile(jar, "w") as archive:
             zip_entry(archive, "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: Kvm\r\n\r\n")
             zip_entry(archive, "icon.png", (APP / "icon.png").read_bytes())
+            zip_entry(archive, "keyboard-fix.dylib", (APP / "keyboard-fix.dylib").read_bytes())
             for path in sorted(classes.rglob("*.class")):
                 zip_entry(archive, path.relative_to(classes).as_posix(), path.read_bytes())
         data = jar.read_bytes()

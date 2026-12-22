@@ -39,6 +39,8 @@ If Java blocks a trusted site, use **Add Java exception** or **Java settings**. 
 
 For Insyde viewers, the macOS launcher includes a small Java VM agent that automatically compensates for the keyboard lock LED memory-management defect in the inspected Insyde 2.5.14 macOS native library. It recognizes that specific build and adjusts one library import at runtime. The fix runs automatically during the usual `kvm` launch and requires no additional setup. The agent source is in [native/hid_fix.c](native/hid_fix.c); maintainers can regenerate the embedded payload with `python3 native/build_hid_fix.py` and the Xcode command line tools.
 
+The Supermicro (ATEN) viewer reads the keyboard lock lights and exits if macOS denies it Input Monitoring access, for example when its window regains focus after opening virtual media. For these viewers KVMFuse loads a second agent that reports no keyboard to that code instead, so the console stays open. No permission is needed. Without it the viewer cannot read the Mac's Caps Lock state, so use Shift for capitals. The source is in [native/keyboard_fix.c](native/keyboard_fix.c); maintainers can rebuild it with `python3 native/build_keyboard_fix.py`, then run `python3 app/build.py`.
+
 ## macOS Retina display
 
 Java 8 misreads the Retina scale on current macOS (it compares screen numbers through `-[NSNumber pointerValue]`, which now returns zero), so its windows are drawn at low resolution and stretched. The KVMFuse window loads a small Java VM agent that restores the expected value in the launcher process only. Its source is in [native/retina_fix.m](native/retina_fix.m); maintainers can regenerate the embedded payload with `python3 native/build_retina_fix.py`.

@@ -129,6 +129,12 @@ def test(home, command, exceptions):
     assert (app / "Resources/KVMFuse.icns").read_bytes() == (ROOT / "app/icon.icns").read_bytes()
     with ZipFile(jar) as archive:
         assert archive.read("icon.png") == (ROOT / "app/icon.png").read_bytes()
+    keyboard = home / "keyboard-fix.dylib"
+    with ZipFile(jar) as archive:
+        keyboard.write_bytes(archive.read("keyboard-fix.dylib"))
+    loaded = subprocess.run(["/usr/bin/arch", "-x86_64", JRE / "bin/java", f"-agentpath:{keyboard}", "-version"],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert loaded.returncode == 0, loaded.stderr
     retina = app / "Resources/retina-fix.dylib"
     assert retina.is_file() and f"-agentpath:$app/Resources/retina-fix.dylib" in (app / "MacOS/iKVM").read_text()
     loaded = subprocess.run(["/usr/bin/arch", "-x86_64", JRE / "bin/java", f"-agentpath:{retina}", "-version"],
