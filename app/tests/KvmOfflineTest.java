@@ -144,6 +144,8 @@ public final class KvmOfflineTest {
                 Kvm.writePinned(legacy, pinned, "1.8.0_513");
                 verify(Kvm.parse(Files.readAllBytes(pinned)).getElementsByTagName("j2se").item(0)
                     .getAttributes().getNamedItem("java-vm-args") == null);
+                String pinnedText = new String(Files.readAllBytes(pinned), UTF_8);
+                verify(!pinnedText.contains("heap-size"));
             }
             Files.write(file, SUPERMICRO.getBytes(UTF_8));
             verify(Kvm.validate(file, false).site.equals("http://bmc.example:80"));

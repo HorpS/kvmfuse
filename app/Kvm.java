@@ -342,6 +342,12 @@ public final class Kvm {
             // Permanent generation options do not exist on Java 8 and make Web Start relaunch the JVM.
             NodeList vmArgs = (NodeList) xpath.evaluate("//*[@java-vm-args]", doc, XPathConstants.NODESET);
             for (int i = 0; i < vmArgs.getLength(); i++) ((Element) vmArgs.item(i)).removeAttribute("java-vm-args");
+            // Supermicro's 128 MB heap also makes Web Start relaunch, detached from the process we wait for.
+            // The Java 8 default heap is larger.
+            for (int i = 0; i < runtimes.getLength(); i++) {
+                ((Element) runtimes.item(i)).removeAttribute("initial-heap-size");
+                ((Element) runtimes.item(i)).removeAttribute("max-heap-size");
+            }
             NodeList optional = (NodeList) xpath.evaluate("//information/icon | //information/shortcut | //information/association | //information/related-content | //information/homepage | /jnlp/update", doc, XPathConstants.NODESET);
             for (int i = 0; i < optional.getLength(); i++) {
                 Node node = optional.item(i);
@@ -465,7 +471,12 @@ public final class Kvm {
                     ProcessBuilder process = new ProcessBuilder(command);
                     configureJava(process);
                     if (flag != null) process.environment().put("JAVA_TOOL_OPTIONS", flag);
-                    run(process, null, log);
+                    try {
+                        run(process, null, log);
+                    } finally {
+                        // A relaunched viewer still reads the temporary files after javaws itself has exited.
+                        while (MAC && viewerRunning(jnlp)) Thread.sleep(1000);
+                    }
                 }
             }
         } finally {
@@ -475,6 +486,18 @@ public final class Kvm {
                 catch (IOException error) { path.toFile().deleteOnExit(); }
             }
         }
+    }
+
+    /** True while any process has this launch file on its command line. */
+    static boolean viewerRunning(Path jnlp) throws IOException {
+        Process list = new ProcessBuilder("/bin/ps", "-axww", "-o", "command=").redirectErrorStream(true).start();
+        list.getOutputStream().close();
+        boolean found = false;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(list.getInputStream()))) {
+            String line;
+            while ((line = reader.readLine()) != null) found |= line.contains(jnlp.toString());
+        }
+        return found;
     }
 
     static void run(ProcessBuilder builder, String input, Consumer<String> log) throws Exception {
