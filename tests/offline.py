@@ -136,7 +136,12 @@ def test(home, command, exceptions):
                             env=env, capture_output=True, text=True, timeout=30)
     assert loaded.returncode == 0, loaded.stderr
     retina = app / "Resources/retina-fix.dylib"
-    assert retina.is_file() and f"-agentpath:$app/Resources/retina-fix.dylib" in (app / "MacOS/iKVM").read_text()
+    assert retina.is_file() and b"-agentpath:%s/Resources/retina-fix.dylib" in (app / "MacOS/iKVM").read_bytes()
+    # A native, signed and readable bundle, so macOS and Spotlight treat it as a normal app.
+    assert (app / "MacOS/iKVM").read_bytes()[:4] == b"\xca\xfe\xba\xbe"
+    assert (app / "MacOS/iKVM").stat().st_mode & 0o777 == 0o755
+    signed = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app_dir], capture_output=True, text=True)
+    assert signed.returncode == 0, signed.stderr
     loaded = subprocess.run(["/usr/bin/arch", "-x86_64", JRE / "bin/java", f"-agentpath:{retina}", "-version"],
                             env=env, capture_output=True, text=True, timeout=30)
     assert loaded.returncode == 0, loaded.stderr

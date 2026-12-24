@@ -1,13 +1,21 @@
 import java.io.*;
+import java.net.HttpURLConnection;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.channels.*;
 import java.nio.file.*;
+import java.lang.reflect.InvocationTargetException;
+import java.security.MessageDigest;
 import java.security.Security;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.jar.*;
 import java.util.stream.*;
+import java.util.zip.GZIPInputStream;
 import javax.net.ssl.*;
 import javax.swing.*;
 import javax.xml.XMLConstants;
@@ -430,12 +438,20 @@ public final class Kvm {
         return command;
     }
 
+    /** Supermicro viewers can run without Web Start. KVMFUSE_WEBSTART=1 turns that off. */
+    static boolean direct(Launch file) {
+        return !file.insyde && file.vendor.startsWith("Supermicro") && !"1".equals(System.getenv("KVMFUSE_WEBSTART"));
+    }
+
     static void launch(Launch file, boolean checkOnly, Consumer<String> log) throws Exception {
+        launch(file, checkOnly, direct(file), log, () -> { });
+    }
+
+    /** Runs the viewer until it closes. Returns its exit code; "opened" runs once the viewer has been started. */
+    static int launch(Launch file, boolean checkOnly, boolean direct, Consumer<String> log, Runnable opened) throws Exception {
         require(WINDOWS || MAC, "This launcher supports Windows x64 and macOS.");
         Path work = Files.createTempDirectory("insyde-ikvm-");
         Path jnlp = work.resolve("launch.jnlp");
-        Path security = work.resolve("viewer.security");
-        Path keyboard = work.resolve("keyboard-fix.dylib");
         try {
             if (MAC && file.insyde) {
                 Files.write(jnlp, file.contents, CREATE_NEW);
@@ -444,63 +460,384 @@ public final class Kvm {
                 args.add("--insyde");
                 if (checkOnly) args.add("check");
                 args.add(jnlp.toString());
-                run(new ProcessBuilder(args), checkOnly ? null : "yes\n", log);
-            } else {
-                String arch = System.getProperty("os.arch");
-                require("amd64".equals(arch) || "x86_64".equals(arch), "Oracle Java 8 x64 is required.");
-                String version = System.getProperty("java.version");
-                writePinned(file, jnlp, version);
-                log.accept("Requested Oracle Java " + version + " (Intel " + arch + ").");
-                List<String> command = new ArrayList<>(Arrays.asList(JAVA_BIN.resolve(WINDOWS ? "javaws.exe" : "javaws").toString(),
-                        "-Xnosplash", "-wait"));
-                String flag = null;
-                if (file.insyde) {
-                    Files.write(security, policy(file.media).getBytes(US_ASCII), CREATE_NEW);
-                    checkJava(security, file.media, log);
-                    flag = "-Djava.security.properties=" + security.toUri().toASCIIString();
-                    command.add("-J" + flag);
-                } else {
-                    require(Files.isRegularFile(Paths.get(command.get(0))), "Java Web Start is missing. Run setup again.");
-                    if (!file.warning.isEmpty()) log.accept("Warning: " + file.warning);
-                    if (file.legacyTls) {
-                        Files.write(security, legacyPolicy().getBytes(US_ASCII), CREATE_NEW);
-                        flag = "-Djava.security.properties=" + security.toUri().toASCIIString();
-                        command.add("-J" + flag);
-                        log.accept("Legacy BMC compatibility: TLS 1.0/1.1 and RSA key exchange allowed for this viewer.");
-                    }
-                    if (file.site.startsWith("http://")) {
-                        log.accept("Warning: the BMC serves this viewer over unencrypted HTTP.");
-                    }
-                    log.accept("Java Web Start descriptor check passed.");
+                return run(new ProcessBuilder(args), checkOnly ? null : "yes\n", log, true, opened);
+            }
+            String arch = System.getProperty("os.arch");
+            require("amd64".equals(arch) || "x86_64".equals(arch), "Oracle Java 8 x64 is required.");
+            if (direct) return launchDirect(file, work, checkOnly, log, opened);
+            return launchWebStart(file, work, checkOnly, log, opened);
+        } finally {
+            deleteTree(work);
+        }
+    }
+
+    private static int launchWebStart(Launch file, Path work, boolean checkOnly, Consumer<String> log, Runnable opened)
+            throws Exception {
+        Path jnlp = work.resolve("launch.jnlp");
+        Path security = work.resolve("viewer.security");
+        String version = System.getProperty("java.version");
+        writePinned(file, jnlp, version);
+        log.accept("Requested Oracle Java " + version + " (Intel " + System.getProperty("os.arch") + ").");
+        List<String> command = new ArrayList<>(Arrays.asList(JAVA_BIN.resolve(WINDOWS ? "javaws.exe" : "javaws").toString(),
+                "-Xnosplash", "-wait"));
+        String flag = null;
+        if (file.insyde) {
+            Files.write(security, policy(file.media).getBytes(US_ASCII), CREATE_NEW);
+            checkJava(security, file.media, log);
+            flag = "-Djava.security.properties=" + security.toUri().toASCIIString();
+            command.add("-J" + flag);
+        } else {
+            require(Files.isRegularFile(Paths.get(command.get(0))), "Java Web Start is missing. Run setup again.");
+            if (!file.warning.isEmpty()) log.accept("Warning: " + file.warning);
+            if (file.legacyTls) {
+                flag = writeLegacyPolicy(security, log);
+                command.add("-J" + flag);
+            }
+            if (file.site.startsWith("http://")) {
+                log.accept("Warning: the BMC serves this viewer over unencrypted HTTP.");
+            }
+            log.accept("Java Web Start descriptor check passed.");
+        }
+        if (checkOnly) return 0;
+        command.add(jnlp.toString());
+        ProcessBuilder process = new ProcessBuilder(command);
+        configureJava(process);
+        String options = flag;
+        if (MAC && file.vendor.startsWith("Supermicro")) options = (flag == null ? "" : flag + " ") + keyboardAgent(work);
+        if (options != null) process.environment().put("JAVA_TOOL_OPTIONS", options);
+        try {
+            return run(process, null, log, true, opened);
+        } finally {
+            // A relaunched viewer still reads the temporary files after javaws itself has exited.
+            while (MAC && viewerRunning(jnlp)) Thread.sleep(1000);
+        }
+    }
+
+    private static String writeLegacyPolicy(Path security, Consumer<String> log) throws IOException {
+        Files.write(security, legacyPolicy().getBytes(US_ASCII), CREATE_NEW);
+        log.accept("Legacy BMC compatibility: TLS 1.0/1.1 and RSA key exchange allowed for this viewer.");
+        return "-Djava.security.properties=" + security.toUri().toASCIIString();
+    }
+
+    /** The Supermicro viewer exits when macOS denies it the keyboard lights; see native/keyboard_fix.c. */
+    private static String keyboardAgent(Path work) throws IOException {
+        Path keyboard = work.resolve("keyboard-fix.dylib");
+        try (InputStream agent = Kvm.class.getResourceAsStream("/keyboard-fix.dylib")) {
+            require(agent != null, "The keyboard compatibility fix is missing. Run setup again.");
+            Files.copy(agent, keyboard);
+        }
+        return "-agentpath:" + keyboard;
+    }
+
+    /**
+     * Downloads the viewer from the BMC and runs it in its own Java process. Web Start would refuse viewers whose
+     * signing certificate has expired unless the site is in the exception list.
+     */
+    private static int launchDirect(Launch file, Path work, boolean checkOnly, Consumer<String> log, Runnable opened)
+            throws Exception {
+        Path java = JAVA_BIN.resolve(WINDOWS ? "java.exe" : "java");
+        require(Files.isRegularFile(java), "Java is missing. Run setup again.");
+        Files.write(work.resolve("launch.jnlp"), file.contents, CREATE_NEW);
+        if (!file.warning.isEmpty()) log.accept("Warning: " + file.warning);
+        if (file.site.startsWith("http://")) log.accept("Warning: the BMC serves this viewer over unencrypted HTTP.");
+        log.accept("Direct launch: running the viewer without Java Web Start, so an expired certificate does not block it.");
+        String policy = writeLegacyPolicy(work.resolve("viewer.security"), log);
+        if (checkOnly) return 0;
+
+        ProcessBuilder fetch = new ProcessBuilder(java.toString(), policy, "-Duser.home=" + HOME, "-cp", appJar().toString(),
+                Kvm.class.getName(), "--fetch", work.toString());
+        configureJava(fetch);
+        run(fetch, null, log);
+
+        List<String> classPath = new ArrayList<>();
+        try (Stream<Path> jars = Files.list(work.resolve("jars"))) {
+            jars.sorted().forEach(jar -> classPath.add(jar.toString()));
+        }
+        classPath.add(appJar().toString());
+        List<String> command = new ArrayList<>(Arrays.asList(java.toString(), policy, "-Duser.home=" + HOME,
+                "-Djava.library.path=" + work.resolve("native")));
+        if (MAC) {
+            command.add("-Xdock:name=" + file.title);
+            command.add(keyboardAgent(work));
+        }
+        // The launch arguments hold the BMC login, so the viewer process reads them from the file.
+        command.addAll(Arrays.asList("-cp", String.join(File.pathSeparator, classPath),
+                Kvm.class.getName(), "--viewer", work.toString()));
+        ProcessBuilder viewer = new ProcessBuilder(command);
+        configureJava(viewer);
+        int code = run(viewer, null, log, false, opened);
+        if (code != 0) log.accept("Viewer exited with code " + code + ".");
+        return code;
+    }
+
+    /** Archives of one kind that apply to this system, the main one first. */
+    private static List<Element> archives(Document doc, XPath xpath, String kind) throws Exception {
+        List<Element> result = new ArrayList<>();
+        NodeList nodes = (NodeList) xpath.evaluate("//resources/" + kind, doc, XPathConstants.NODESET);
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Element archive = (Element) nodes.item(i);
+            if (!compatibleResources((Element) archive.getParentNode(), WINDOWS)) continue;
+            if ("true".equals(archive.getAttribute("main"))) result.add(0, archive);
+            else result.add(archive);
+        }
+        return result;
+    }
+
+    /** "--fetch": download the viewer archives of a launch file into its working folder. */
+    static void fetch(Path work) throws Exception {
+        Document doc = parse(Files.readAllBytes(work.resolve("launch.jnlp")));
+        XPath xpath = XPathFactory.newInstance().newXPath();
+        URI base = new URI(xpath.evaluate("/jnlp/@codebase", doc));
+        String site = origin(base, true);
+        SSLSocketFactory sockets = pinnedFactory(site);
+        List<Element> jars = archives(doc, xpath, "jar");
+        List<Element> libraries = archives(doc, xpath, "nativelib");
+        require(!jars.isEmpty(), "This viewer has no Java application archive for this system.");
+        boolean packed = "true".equals(xpath.evaluate("//property[@name='jnlp.packEnabled']/@value", doc));
+        boolean versioned = "true".equals(xpath.evaluate("//property[@name='jnlp.versionEnabled']/@value", doc));
+        Path jarFolder = Files.createDirectory(work.resolve("jars"));
+        Path nativeFolder = Files.createDirectory(work.resolve("native"));
+        int number = 0;
+        for (Element jar : jars) {
+            download(base.resolve(archiveName(jar, versioned)), site, sockets, packed,
+                    jarFolder.resolve(String.format("%02d.jar", number++)));
+        }
+        int found = 0;
+        for (Element library : libraries) {
+            Path archive = work.resolve(String.format("native-%02d.jar", number++));
+            download(base.resolve(archiveName(library, versioned)), site, sockets, packed, archive);
+            found += extractLibraries(archive, nativeFolder);
+        }
+        System.out.println("Downloaded " + jars.size() + " viewer archive(s) and " + found
+                + " native library file(s) from " + site + ".");
+    }
+
+    /** Web Start's versioned naming: iKVM.jar version 1.2 is served as iKVM__V1.2.jar. */
+    static String archiveName(Element archive, boolean versioned) throws IOException {
+        String href = archive.getAttribute("href");
+        String version = archive.getAttribute("version");
+        if (!versioned || version.isEmpty() || !href.endsWith(".jar")) return href;
+        require(version.matches("[A-Za-z0-9._-]+"), "Invalid Java resource address.");
+        return href.substring(0, href.length() - 4) + "__V" + version + ".jar";
+    }
+
+    /** Many BMCs keep only the compressed .jar.pack.gz form that Web Start asks for when packEnabled is set. */
+    private static void download(URI address, String site, SSLSocketFactory sockets, boolean packed, Path target)
+            throws Exception {
+        require(origin(address, true).equals(site) && address.getFragment() == null,
+                "Java resources must be served by the displayed management address.");
+        URI compressed = new URI(address + ".pack.gz");
+        Path raw = target.resolveSibling(target.getFileName() + ".download");
+        boolean unpack = packed && address.getQuery() == null;
+        int code = get(unpack ? compressed : address, sockets, raw);
+        if (code != 200 && address.getQuery() == null) {
+            unpack = !unpack;
+            code = get(unpack ? compressed : address, sockets, raw);
+        }
+        require(code == 200, "The BMC answered HTTP " + code + " for " + address.getPath() + ".");
+        try {
+            if (unpack) {
+                try (InputStream stream = new GZIPInputStream(Files.newInputStream(raw));
+                        JarOutputStream jar = new JarOutputStream(Files.newOutputStream(target, CREATE_NEW, WRITE))) {
+                    Pack200.newUnpacker().unpack(limited(stream), jar);
                 }
-                if (!checkOnly) {
-                    command.add(jnlp.toString());
-                    ProcessBuilder process = new ProcessBuilder(command);
-                    configureJava(process);
-                    String options = flag;
-                    if (MAC && file.vendor.startsWith("Supermicro")) {
-                        // This viewer exits when macOS denies it the keyboard lights; see native/keyboard_fix.c.
-                        try (InputStream agent = Kvm.class.getResourceAsStream("/keyboard-fix.dylib")) {
-                            require(agent != null, "The keyboard compatibility fix is missing. Run setup again.");
-                            Files.copy(agent, keyboard);
-                        }
-                        options = (flag == null ? "" : flag + " ") + "-agentpath:" + keyboard;
+            } else {
+                Files.move(raw, target);
+            }
+            try (JarFile jar = new JarFile(target.toFile())) {
+                require(jar.entries().hasMoreElements(), "The BMC sent an empty viewer archive.");
+            }
+        } catch (IOException | RuntimeException error) {
+            throw new IOException("The BMC sent an invalid viewer archive for " + address.getPath() + ".", error);
+        } finally {
+            Files.deleteIfExists(raw);
+        }
+    }
+
+    private static int get(URI address, SSLSocketFactory sockets, Path target) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) address.toURL().openConnection();
+        try {
+            if (connection instanceof HttpsURLConnection) {
+                ((HttpsURLConnection) connection).setSSLSocketFactory(sockets);
+                // BMC certificates rarely name their address; the remembered certificate identifies the server.
+                ((HttpsURLConnection) connection).setHostnameVerifier((host, session) -> true);
+            }
+            connection.setInstanceFollowRedirects(false);
+            connection.setUseCaches(false);
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(60000);
+            int code = connection.getResponseCode();
+            if (code != 200) return code;
+            try (InputStream input = limited(connection.getInputStream());
+                    OutputStream output = Files.newOutputStream(target, CREATE, TRUNCATE_EXISTING, WRITE)) {
+                copy(input, output);
+            }
+            return code;
+        } catch (SSLException error) {
+            // Show our own certificate message instead of the wrapped one.
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                if (cause.getClass() == CertificateException.class) throw new IOException(cause.getMessage(), error);
+            }
+            throw error;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static InputStream limited(InputStream stream) {
+        return new FilterInputStream(stream) {
+            private long left = 64L * 1024 * 1024;
+            private int count(int read) throws IOException {
+                if (read > 0) require((left -= read) >= 0, "A viewer archive is unexpectedly large.");
+                return read;
+            }
+            @Override public int read() throws IOException {
+                int value = super.read();
+                if (value >= 0) count(1);
+                return value;
+            }
+            @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                return count(super.read(buffer, offset, length));
+            }
+            @Override public boolean markSupported() { return false; }
+        };
+    }
+
+    private static void copy(InputStream input, OutputStream output) throws IOException {
+        byte[] buffer = new byte[65536];
+        for (int read; (read = input.read(buffer)) > 0; ) output.write(buffer, 0, read);
+    }
+
+    static int extractLibraries(Path archive, Path folder) throws IOException {
+        int count = 0;
+        try (JarFile jar = new JarFile(archive.toFile())) {
+            for (JarEntry entry : Collections.list(jar.entries())) {
+                String path = entry.getName().replace('\\', '/');
+                String name = path.substring(path.lastIndexOf('/') + 1);
+                if (entry.isDirectory() || path.startsWith("META-INF/")
+                        || !name.matches("[A-Za-z0-9._+-]+\\.(jnilib|dylib|dll|so)")) continue;
+                try (InputStream input = limited(jar.getInputStream(entry));
+                        OutputStream output = Files.newOutputStream(folder.resolve(name), CREATE_NEW, WRITE)) {
+                    copy(input, output);
+                }
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static Path certificateStore() {
+        String override = System.getProperty("kvmfuse.certificates");
+        if (override != null) return Paths.get(override);
+        if (WINDOWS) return Paths.get(System.getenv("APPDATA"), "KVMFuse", "bmc-certificates.txt");
+        return HOME.resolve("Library/Application Support/KVMFuse/bmc-certificates.txt");
+    }
+
+    /** BMC certificates are self-signed: remember the first one from each address and refuse a different one later. */
+    static void checkPin(String site, String fingerprint) throws IOException {
+        Path store = certificateStore();
+        Files.createDirectories(store.getParent());
+        try (FileChannel channel = FileChannel.open(store, CREATE, READ, WRITE, NOFOLLOW_LINKS);
+                FileLock lock = channel.lock()) {
+            require(channel.size() < 1024 * 1024, "The BMC certificate list is unexpectedly large: " + store);
+            ByteBuffer bytes = ByteBuffer.allocate((int) channel.size());
+            while (bytes.hasRemaining() && channel.read(bytes) > 0) { }
+            String current = new String(bytes.array(), UTF_8);
+            for (String line : current.split("\\r?\\n")) {
+                String[] entry = line.trim().split("\\s+");
+                if (entry.length != 2 || !entry[0].equalsIgnoreCase(site)) continue;
+                require(entry[1].equalsIgnoreCase(fingerprint), "The HTTPS certificate of " + site
+                        + " changed since KVMFuse first connected. If the BMC really got a new certificate, remove its line from "
+                        + store + " and try again.");
+                return;
+            }
+            String prefix = current.isEmpty() || current.endsWith("\n") ? "" : "\n";
+            ByteBuffer data = UTF_8.encode(prefix + site + " " + fingerprint + "\n");
+            channel.position(channel.size());
+            while (data.hasRemaining()) channel.write(data);
+            channel.force(true);
+        }
+        System.out.println("First connection to " + site + ": remembered its certificate (SHA-256 "
+                + fingerprint.substring(0, Math.min(16, fingerprint.length())) + "...).");
+    }
+
+    private static SSLSocketFactory pinnedFactory(String site) throws Exception {
+        TrustManager trust = new X509ExtendedTrustManager() {
+            private void verify(X509Certificate[] chain) throws CertificateException {
+                if (chain == null || chain.length == 0) throw new CertificateException("The BMC sent no certificate.");
+                try {
+                    StringBuilder text = new StringBuilder();
+                    for (byte value : MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded())) {
+                        text.append(String.format("%02x", value));
                     }
-                    if (options != null) process.environment().put("JAVA_TOOL_OPTIONS", options);
-                    try {
-                        run(process, null, log);
-                    } finally {
-                        // A relaunched viewer still reads the temporary files after javaws itself has exited.
-                        while (MAC && viewerRunning(jnlp)) Thread.sleep(1000);
-                    }
+                    checkPin(site, text.toString());
+                } catch (CertificateException error) {
+                    throw error;
+                } catch (Exception error) {
+                    throw new CertificateException(error.getMessage(), error);
                 }
             }
-        } finally {
-            work.toFile().deleteOnExit();
-            for (Path path : Arrays.asList(security, keyboard, jnlp, work)) {
+            private void refuse() throws CertificateException {
+                throw new CertificateException("Client certificates are not accepted.");
+            }
+            @Override public void checkServerTrusted(X509Certificate[] chain, String type) throws CertificateException { verify(chain); }
+            @Override public void checkServerTrusted(X509Certificate[] chain, String type, Socket socket) throws CertificateException { verify(chain); }
+            @Override public void checkServerTrusted(X509Certificate[] chain, String type, SSLEngine engine) throws CertificateException { verify(chain); }
+            @Override public void checkClientTrusted(X509Certificate[] chain, String type) throws CertificateException { refuse(); }
+            @Override public void checkClientTrusted(X509Certificate[] chain, String type, Socket socket) throws CertificateException { refuse(); }
+            @Override public void checkClientTrusted(X509Certificate[] chain, String type, SSLEngine engine) throws CertificateException { refuse(); }
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        };
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, new TrustManager[]{trust}, null);
+        return context.getSocketFactory();
+    }
+
+    /** "--viewer": run the downloaded viewer inside this process, with the arguments from its launch file. */
+    static void startViewer(Path work) throws Exception {
+        Document doc = parse(Files.readAllBytes(work.resolve("launch.jnlp")));
+        XPath xpath = XPathFactory.newInstance().newXPath();
+        String main = xpath.evaluate("/jnlp/application-desc/@main-class", doc).trim();
+        if (main.isEmpty()) {
+            try (JarFile jar = new JarFile(work.resolve("jars/00.jar").toFile())) {
+                Manifest manifest = jar.getManifest();
+                String declared = manifest == null ? null : manifest.getMainAttributes().getValue("Main-Class");
+                main = declared == null ? "" : declared.trim();
+            }
+        }
+        require(!main.isEmpty(), "The viewer does not name its main class.");
+        NodeList nodes = (NodeList) xpath.evaluate("/jnlp/application-desc/argument", doc, XPathConstants.NODESET);
+        String[] arguments = new String[nodes.getLength()];
+        for (int i = 0; i < arguments.length; i++) arguments[i] = nodes.item(i).getTextContent();
+        try {
+            Class.forName(main, true, ClassLoader.getSystemClassLoader())
+                    .getMethod("main", String[].class).invoke(null, (Object) arguments);
+        } catch (InvocationTargetException error) {
+            throw new IOException("The viewer failed to start: " + error.getCause(), error.getCause());
+        }
+    }
+
+    /** One plain sentence for a failed launch. */
+    static String explain(String message) {
+        if (message == null || message.trim().isEmpty()) return "The console could not be opened. The log may show why.";
+        String text = message.toLowerCase(Locale.ROOT);
+        if (text.matches("(?s).*(timed out|connection refused|no route to host|network is unreachable|unknown host|unknownhost).*"))
+            return "Can't reach the BMC. Check the VPN or network, then try again.";
+        if (text.contains("the bmc answered http"))
+            return "The BMC didn't send its viewer files. Download a new launch file and try again.";
+        if (text.matches("(?s).*(handshake|protocol_version|no appropriate protocol|connection reset).*"))
+            return "The secure connection to the BMC failed. The log shows the details.";
+        return message;
+    }
+
+    private static void deleteTree(Path folder) {
+        try (Stream<Path> paths = Files.walk(folder)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).collect(Collectors.toList())) {
                 try { Files.deleteIfExists(path); }
                 catch (IOException error) { path.toFile().deleteOnExit(); }
             }
+        } catch (IOException | UncheckedIOException error) {
+            folder.toFile().deleteOnExit();
         }
     }
 
@@ -517,8 +854,14 @@ public final class Kvm {
     }
 
     static void run(ProcessBuilder builder, String input, Consumer<String> log) throws Exception {
+        run(builder, input, log, true, () -> { });
+    }
+
+    private static int run(ProcessBuilder builder, String input, Consumer<String> log, boolean mustSucceed, Runnable started)
+            throws Exception {
         builder.redirectErrorStream(true);
         Process process = builder.start();
+        started.run();
         try (OutputStream stream = process.getOutputStream()) {
             if (input != null) stream.write(input.getBytes(UTF_8));
         }
@@ -528,7 +871,9 @@ public final class Kvm {
                 if (!line.matches("(?i).*(session|token|password|authorization|cookie).*")) log.accept(line);
             }
         }
-        require(process.waitFor() == 0, "Viewer command failed. Review the Java message or run kvm check.");
+        int code = process.waitFor();
+        require(code == 0 || !mustSucceed, "Viewer command failed. Review the Java message or run kvm check.");
+        return code;
     }
 
     static boolean sameSite(String entry, String site) {
@@ -536,6 +881,34 @@ public final class Kvm {
         String defaultPort = site.startsWith("http://") ? ":80" : ":443";
         return clean.equalsIgnoreCase(site) || (site.endsWith(defaultPort)
                 && clean.equalsIgnoreCase(site.substring(0, site.length() - defaultPort.length())));
+    }
+
+    /** Whether a site is in the Java exception list; UNKNOWN when Java keeps that list somewhere else. */
+    enum Listed { YES, NO, UNKNOWN }
+
+    static Listed exceptionState(String site) {
+        return exceptionState(HOME.resolve(MAC ? "Library/Application Support/Oracle/Java/Deployment"
+                : "AppData/LocalLow/Sun/Java/Deployment"), site);
+    }
+
+    static Listed exceptionState(Path deployment, String site) {
+        try {
+            Path props = deployment.resolve("deployment.properties");
+            if (Files.exists(props)) {
+                Properties settings = new Properties();
+                try (InputStream stream = Files.newInputStream(props)) { settings.load(stream); }
+                if (settings.containsKey("deployment.user.security.exception.sites")
+                        || Boolean.parseBoolean(settings.getProperty("deployment.user.profile.roaming"))
+                        || Boolean.parseBoolean(settings.getProperty("deployment.roaming.profile"))) return Listed.UNKNOWN;
+            }
+            Path list = deployment.resolve("security/exception.sites");
+            if (!Files.exists(list, NOFOLLOW_LINKS)) return Listed.NO;
+            if (!Files.isRegularFile(list, NOFOLLOW_LINKS) || Files.size(list) >= 4 * 1024 * 1024) return Listed.UNKNOWN;
+            String entries = new String(Files.readAllBytes(list), UTF_8);
+            return Arrays.stream(entries.split("\\r?\\n")).anyMatch(line -> sameSite(line, site)) ? Listed.YES : Listed.NO;
+        } catch (IOException | RuntimeException error) {
+            return Listed.UNKNOWN;
+        }
     }
 
     static void addException(String site, Consumer<String> log) throws Exception {
@@ -622,9 +995,15 @@ public final class Kvm {
             if (args.length > 0 && "--cipher-check".equals(args[0])) {
                 require(args.length == 2, "Invalid cipher check mode.");
                 cipherCheck("1".equals(args[1]));
+            } else if (args.length == 2 && "--fetch".equals(args[0])) {
+                fetch(Paths.get(args[1]));
+            } else if (args.length == 2 && "--viewer".equals(args[0])) {
+                startViewer(Paths.get(args[1]));
             } else if (args.length > 0 && "--cli".equals(args[0])) {
                 cli(Arrays.copyOfRange(args, 1, args.length));
             } else {
+                // Cmd+Q goes through the window, which warns while consoles are open.
+                System.setProperty("apple.eawt.quitStrategy", "CLOSE_ALL_WINDOWS");
                 System.setProperty("awt.useSystemAAFontSettings", "on");
                 System.setProperty("swing.aatext", "true");
                 UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());

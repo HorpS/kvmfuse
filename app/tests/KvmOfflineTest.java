@@ -64,6 +64,47 @@ public final class KvmOfflineTest {
         throw new AssertionError("Accepted invalid JNLP");
     }
 
+    /** Certificate memory, archive names and library extraction for viewers opened without Web Start. */
+    private static void directLaunch(Path work) throws Exception {
+        Path store = work.resolve("certificates.txt");
+        System.setProperty("kvmfuse.certificates", store.toString());
+        try {
+            Kvm.checkPin("https://bmc.example:443", "aa11");
+            Kvm.checkPin("https://bmc.example:443", "AA11");
+            Kvm.checkPin("https://other.example:443", "bb22");
+            verify(Files.readAllLines(store, UTF_8).equals(Arrays.asList("https://bmc.example:443 aa11", "https://other.example:443 bb22")));
+            boolean refused = false;
+            try { Kvm.checkPin("https://bmc.example:443", "cc33"); }
+            catch (java.io.IOException expected) { refused = expected.getMessage().contains("changed"); }
+            verify(refused);
+            verify(Files.readAllLines(store, UTF_8).size() == 2);
+        } finally {
+            System.clearProperty("kvmfuse.certificates");
+        }
+
+        org.w3c.dom.Element archive = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                .newDocument().createElement("jar");
+        archive.setAttribute("href", "liblinux.jar");
+        verify(Kvm.archiveName(archive, true).equals("liblinux.jar"));
+        archive.setAttribute("version", "1.0.5");
+        verify(Kvm.archiveName(archive, true).equals("liblinux__V1.0.5.jar"));
+        verify(Kvm.archiveName(archive, false).equals("liblinux.jar"));
+
+        Path jar = work.resolve("native.jar");
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(jar))) {
+            for (String name : Arrays.asList("META-INF/skip.dll", "../../libouter.jnilib", "viewer.dll", "readme.txt")) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(name));
+                zip.write(1);
+                zip.closeEntry();
+            }
+        }
+        // Entries must land in the target folder whatever path they claim.
+        verify(Kvm.extractLibraries(jar, work) == 2);
+        verify(Files.exists(work.resolve("libouter.jnilib")) && Files.exists(work.resolve("viewer.dll")));
+        verify(!Files.exists(work.resolve("skip.dll")) && !Files.exists(work.resolve("readme.txt")));
+        verify(Kvm.explain("connect timed out").startsWith("Can't reach the BMC"));
+    }
+
     public static void main(String[] args) throws Exception {
         Path work = Files.createTempDirectory("ikvm-test-");
         try {
@@ -113,6 +154,20 @@ public final class KvmOfflineTest {
             verify(doc.getElementsByTagName("nativelib").getLength() == 2);
             verify(Kvm.sameSite("https://bmc.example/", "https://bmc.example:443"));
             verify(!Kvm.sameSite("https://other.example", "https://bmc.example:443"));
+            Path deployment = Files.createTempDirectory("kvm-exceptions-");
+            Path sites = deployment.resolve("security/exception.sites");
+            Path settings = deployment.resolve("deployment.properties");
+            try {
+                verify(Kvm.exceptionState(deployment, "https://bmc.example:443") == Kvm.Listed.NO);
+                Files.createDirectories(sites.getParent());
+                Files.write(sites, "https://bmc.example/\r\nhttp://old.example:80\r\n".getBytes("UTF-8"));
+                verify(Kvm.exceptionState(deployment, "https://bmc.example:443") == Kvm.Listed.YES);
+                verify(Kvm.exceptionState(deployment, "http://bmc.example:80") == Kvm.Listed.NO);
+                Files.write(settings, "deployment.user.security.exception.sites=/elsewhere\n".getBytes("UTF-8"));
+                verify(Kvm.exceptionState(deployment, "https://bmc.example:443") == Kvm.Listed.UNKNOWN);
+            } finally {
+                for (Path path : new Path[]{sites, sites.getParent(), settings, deployment}) Files.deleteIfExists(path);
+            }
             reject(file, DOC.replace("https://bmc", "https://other"));
             reject(file, DOC.replace("libwin_x86_64.jar", "external.jar"));
             reject(file, DOC.replace("version=\"1.6.0+\"", "version=\"1.6.0+\" java-vm-args=\"unsafe\""));
@@ -179,6 +234,7 @@ public final class KvmOfflineTest {
             Files.setLastModifiedTime(unrelated, FileTime.fromMillis(300000));
             verify(Kvm.latest(work, true).file.equals(arbitrary));
             verify(Kvm.latest(work, false).file.equals(arbitrary));
+            directLaunch(work);
             String disabled = Security.getProperty("jdk.tls.disabledAlgorithms");
             if (disabled != null && disabled.contains("TLS_RSA_*")) {
                 for (boolean media : Arrays.asList(true, false)) {
