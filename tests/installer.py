@@ -56,6 +56,8 @@ elif name == "pkgutil":
     else:
         print("1. Developer ID Installer: Other Company (AAAAAAAAAA)")
 elif name == "sudo":
+    if os.environ.get("IKVM_TEST_REMOVE"):
+        Path(os.environ["IKVM_TEST_REMOVE"]).unlink()
     assert args[0] == "/usr/sbin/installer" and args[1] == "-pkg"
     assert args[3:] == ["-target", "/"]
     (jre / "bin").mkdir(parents=True, exist_ok=True)
@@ -102,6 +104,11 @@ def run(launcher, env, answer="", valid=True):
     return result.stdout
 
 
+def copies():
+    return set(Path("/tmp").glob("kvmfuse-setup.*"))
+
+
+before = copies()
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     fresh = root / "fresh"
@@ -119,6 +126,12 @@ with tempfile.TemporaryDirectory() as folder:
     assert (fresh / "calls").read_text().splitlines().count("sudo") == 1
     assert (home / ".zshrc").read_text().count("export PATH") == 1
 
+    # The installed command can run setup again on itself.
+    installed = home / ".local/bin/kvm"
+    result = subprocess.run([installed, "install"], env=env, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0 and "Setup complete" in result.stdout, (result.stdout, result.stderr)
+    assert installed.read_bytes() == launcher.read_bytes()
+
     # A previously installed ARM runtime or an obsolete TLS policy is replaced.
     release = fresh / "jre/release"
     release.write_text(release.read_text().replace('OS_ARCH="x86_64"', 'OS_ARCH="aarch64"'))
@@ -127,6 +140,24 @@ with tempfile.TemporaryDirectory() as folder:
     (fresh / "jre/lib/security/java.security").write_text("jdk.tls.disabledAlgorithms=SSLv3\n")
     assert "Setup complete" in run(launcher, env, "yes\n")
     assert (fresh / "calls").read_text().splitlines().count("sudo") == 3
+
+    # The installer file may disappear while Java is being installed.
+    moved = root / "moved"
+    launcher, home, env = setup(moved)
+    original = launcher.read_bytes()
+    env["IKVM_TEST_REMOVE"] = str(launcher)
+    assert "Setup complete" in run(launcher, env, "yes\n")
+    assert not launcher.exists()
+    assert (home / ".local/bin/kvm").read_bytes() == original
+    assert (home / ".local/bin/jsec").read_bytes() == original
+
+    # Without a file of its own, setup stops before it changes anything.
+    piped = root / "piped"
+    launcher, home, env = setup(piped)
+    result = subprocess.run(["/bin/zsh", "-f"], input=launcher.read_text(), env=env, cwd=home, text=True,
+                            capture_output=True, timeout=30)
+    assert result.returncode != 0 and "cannot be piped" in result.stderr, (result.stdout, result.stderr)
+    assert not (piped / "calls").exists() and not list(home.iterdir())
 
     rejected = root / "rejected"
     launcher, home, env = setup(rejected)
@@ -144,4 +175,5 @@ with tempfile.TemporaryDirectory() as folder:
     assert not Path((bad / "mount").read_text()).parent.exists()
     assert not (home / ".local/bin/kvm").exists()
 
+assert copies() == before
 print("One-file installer checks passed")

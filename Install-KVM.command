@@ -117,8 +117,8 @@ install_gui() (
   <key>CFBundleIconFile</key><string>KVMFuse.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-  <key>CFBundleVersion</key><string>7</string>
-  <key>CFBundleShortVersionString</key><string>0.6.0</string>
+  <key>CFBundleVersion</key><string>8</string>
+  <key>CFBundleShortVersionString</key><string>0.6.1</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -7776,6 +7776,14 @@ case ${1:-} in
 install)
   (( EUID != 0 )) || fail 'Open this file using your normal macOS account. Setup requests administrator access for Java.'
   print 'KVMFuse for macOS setup'
+  # Keep a copy from the start: the file may be moved while Java installs, or already be the installed command.
+  if [[ ! -f "${0:a}" ]] || ! grep -q '^# Insyde iKVM shortcuts v1 (macOS)$' "${0:a}"; then
+    fail 'Setup needs its own file, so it cannot be piped or pasted into Terminal. Download Install-KVM.zip, extract it and open Install-KVM.command:
+https://github.com/HorpS/kvmfuse/releases/latest'
+  fi
+  self_dir=$(mktemp -d /tmp/kvmfuse-setup.XXXXXXXX)
+  trap 'rm -f "$self_dir/kvm"; rmdir "$self_dir" 2>/dev/null || true' EXIT ZERR
+  cp "${0:a}" "$self_dir/kvm"
   dest="$HOME/.local/bin"
   mkdir -p "$dest"
   for name in kvm jsec; do
@@ -7793,7 +7801,7 @@ install)
     java_ready && "$jre/bin/java" -version >/dev/null 2>&1 || fail 'Java 8 x64 with Web Start could not be verified after installation.'
   fi
   for name in kvm jsec; do
-    /usr/bin/install -m 700 "${0:a}" "$dest/$name"
+    /usr/bin/install -m 700 "$self_dir/kvm" "$dest/$name"
   done
   rc="${ZDOTDIR:-$HOME}/.zshrc"
   if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?PATH=.*(\$HOME|~)/\.local/bin(:|$|")' "$rc" 2>/dev/null && ! grep -Fq "$dest:" "$rc" 2>/dev/null; then
